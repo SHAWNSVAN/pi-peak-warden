@@ -27,6 +27,7 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "files": [
+    ".claude",
     "extensions",
     "lib",
     "README.md",
