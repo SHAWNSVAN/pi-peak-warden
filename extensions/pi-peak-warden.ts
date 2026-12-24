@@ -37,6 +37,9 @@ export function loadConfig(agentDir) {
     if (typeof raw.continuationText === "string" && raw.continuationText.trim() !== "") {
       config.continuationText = raw.continuationText;
     }
+    if (raw.loopMode === "observe" || raw.loopMode === "truncate") {
+      config.loopMode = raw.loopMode;
+    }
     return config;
   } catch {
     return {};

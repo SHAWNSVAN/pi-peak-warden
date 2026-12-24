@@ -15,7 +15,7 @@ import {
   classifyToolCalls,
   cleanAssistantMessage,
 } from "../lib/message-guard.ts";
-import wardenExtension from "../extensions/pi-peak-warden.ts";
+import wardenExtension, { loadConfig } from "../extensions/pi-peak-warden.ts";
 
 function assistant(overrides = {}) {
   return {
@@ -234,19 +234,27 @@ test("garbled characters are removed up to the limit and truncate beyond it", ()
   assert.equal(zero.message.content[0].text, `abc${truncationMarker("garbled")}`);
 });
 
-test("repetition loop truncates repeated sentences preserving two clean copies", () => {
+test("repetition loop is observed without truncation by default", () => {
   const phrase = "This is a repeated sentence for the loop test. ";
   const message = assistant({
     content: [{ type: "text", text: phrase.repeat(3) + "TAIL_SECRET" }],
   });
-  const first = assertIdempotent(message);
-  assert.equal(first.truncated, true);
-  assert.equal(first.truncationCode, "loop");
-  assert.equal(first.message.content[0].text, `${phrase.repeat(2)}${truncationMarker("loop")}`);
-  assert.ok(!JSON.stringify(first.message).includes("TAIL_SECRET"));
+  const snapshot = structuredClone(message);
+  const first = cleanAssistantMessage(message);
+  assert.equal(first.changed, false);
+  assert.equal(first.truncated, false);
+  assert.equal(first.truncationCode, null);
+  assert.deepEqual(first.codes, ["loop"]);
+  assert.equal(first.message, message);
+  assert.deepEqual(message, snapshot);
+  assert.ok(!JSON.stringify(first.message).includes(truncationMarker("loop")));
+
+  const invalid = cleanAssistantMessage(message, { loopMode: "bogus" });
+  assert.equal(invalid.changed, false);
+  assert.deepEqual(invalid.codes, ["loop"]);
 });
 
-test("6/8/12-word n-gram loops truncate at the third occurrence", () => {
+test("6/8/12-word n-gram loops are observed without truncation by default", () => {
   for (const words of [
     ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
     ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"],
@@ -256,15 +264,43 @@ test("6/8/12-word n-gram loops truncate at the third occurrence", () => {
     const message = assistant({
       content: [{ type: "text", text: phrase.repeat(3) + "TAIL_SECRET" }],
     });
-    const first = assertIdempotent(message);
-    assert.equal(first.truncated, true, `n=${words.length}`);
-    assert.equal(first.truncationCode, "loop");
-    assert.equal(first.message.content[0].text, `${phrase.repeat(2)}${truncationMarker("loop")}`);
-    assert.ok(!JSON.stringify(first.message).includes("TAIL_SECRET"));
+    const first = cleanAssistantMessage(message);
+    assert.equal(first.changed, false, `n=${words.length}`);
+    assert.equal(first.message, message);
+    assert.deepEqual(first.codes, ["loop"]);
+    assert.ok(!JSON.stringify(first.message).includes(truncationMarker("loop")));
   }
 });
 
-test("loop detection spans content blocks and reasoning blocks", () => {
+test("loopMode truncate truncates repeated sentences and n-gram loops", () => {
+  const phrase = "This is a repeated sentence for the loop test. ";
+  const sentence = assistant({
+    content: [{ type: "text", text: phrase.repeat(3) + "TAIL_SECRET" }],
+  });
+  const first = assertIdempotent(sentence, { loopMode: "truncate" });
+  assert.equal(first.truncated, true);
+  assert.equal(first.truncationCode, "loop");
+  assert.equal(first.message.content[0].text, `${phrase.repeat(2)}${truncationMarker("loop")}`);
+  assert.ok(!JSON.stringify(first.message).includes("TAIL_SECRET"));
+
+  for (const words of [
+    ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
+    ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"],
+    ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12"],
+  ]) {
+    const ngramPhrase = `${words.join(" ")} `;
+    const message = assistant({
+      content: [{ type: "text", text: ngramPhrase.repeat(3) + "TAIL_SECRET" }],
+    });
+    const result = assertIdempotent(message, { loopMode: "truncate" });
+    assert.equal(result.truncated, true, `n=${words.length}`);
+    assert.equal(result.truncationCode, "loop");
+    assert.equal(result.message.content[0].text, `${ngramPhrase.repeat(2)}${truncationMarker("loop")}`);
+    assert.ok(!JSON.stringify(result.message).includes("TAIL_SECRET"));
+  }
+});
+
+test("loop detection is observed across content blocks by default", () => {
   const phrase = "A repeated thought sentence long enough for detection. ";
   const message = assistant({
     content: [
@@ -273,7 +309,25 @@ test("loop detection spans content blocks and reasoning blocks", () => {
       { type: "text", text: "AFTER_THINKING" },
     ],
   });
-  const first = assertIdempotent(message);
+  const snapshot = structuredClone(message);
+  const first = cleanAssistantMessage(message);
+  assert.equal(first.changed, false);
+  assert.equal(first.truncated, false);
+  assert.deepEqual(first.codes, ["loop"]);
+  assert.equal(first.message, message);
+  assert.deepEqual(message, snapshot);
+});
+
+test("loopMode truncate spans content blocks and reasoning blocks", () => {
+  const phrase = "A repeated thought sentence long enough for detection. ";
+  const message = assistant({
+    content: [
+      { type: "thinking", thinking: phrase.repeat(2) },
+      { type: "thinking", thinking: phrase + "THINKING_TAIL" },
+      { type: "text", text: "AFTER_THINKING" },
+    ],
+  });
+  const first = assertIdempotent(message, { loopMode: "truncate" });
   assert.equal(first.truncated, true);
   assert.equal(first.truncationCode, "loop");
   assert.equal(first.message.content[0].thinking, phrase.repeat(2));
@@ -320,7 +374,7 @@ test("end state classification recognizes stop, silent stop, length, tool use, a
       content: [{ type: "toolCall", id: "1", name: "x", arguments: {} }],
       stopReason: "stop",
     })),
-    { kind: "stop", codes: ["bad_finish"] },
+    { kind: "stop", codes: [] },
   );
   assert.deepEqual(
     classifyAssistantEnd(assistant({ stopReason: "length", content: [{ type: "text", text: "x" }] })),
@@ -471,6 +525,63 @@ test("message_end handler logs bad tool calls without rewriting the message", ()
     assert.equal(records[0].code, "tool_bad_json");
     assert.equal(records[0].status, "logged");
   });
+});
+
+test("message_end logs loop hits without changing the message by default", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  const phrase = "This is a repeated sentence for the loop test. ";
+  const message = assistant({
+    content: [{ type: "text", text: phrase.repeat(3) + "LOOP_BODY_SECRET" }],
+  });
+  const snapshot = structuredClone(message);
+  withEnv(dir, () => {
+    const result = handler({ type: "message_end", message });
+    assert.equal(result, undefined);
+    assert.deepEqual(message, snapshot);
+    assert.ok(!JSON.stringify(message).includes(truncationMarker("loop")));
+    const logText = readFileSync(join(dir, "pi-peak-warden.jsonl"), "utf8");
+    assert.ok(!logText.includes("LOOP_BODY_SECRET"));
+    assert.ok(!logText.includes("repeated sentence"));
+    const records = readLog(dir);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].code, "loop");
+    assert.equal(records[0].status, "logged");
+  });
+});
+
+test("message_end truncates loop hits only when loopMode is explicitly truncate", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  writeFileSync(join(dir, "pi-peak-warden.json"), JSON.stringify({ loopMode: "truncate" }));
+  const phrase = "This is a repeated sentence for the loop test. ";
+  const message = assistant({
+    content: [{ type: "text", text: phrase.repeat(3) + "LOOP_BODY_SECRET" }],
+  });
+  withEnv(dir, () => {
+    const result = handler({ type: "message_end", message });
+    assert.ok(result && result.message);
+    assert.equal(result.message.content[0].text, `${phrase.repeat(2)}${truncationMarker("loop")}`);
+    assert.ok(!JSON.stringify(result.message).includes("LOOP_BODY_SECRET"));
+    const records = readLog(dir);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].code, "loop");
+    assert.equal(records[0].status, "cleaned");
+  });
+});
+
+test("loadConfig accepts valid loopMode values and ignores invalid ones", () => {
+  const dir = freshAgentDir();
+  assert.deepEqual(loadConfig(dir), {});
+  writeFileSync(join(dir, "pi-peak-warden.json"), JSON.stringify({ loopMode: "truncate" }));
+  assert.equal(loadConfig(dir).loopMode, "truncate");
+  writeFileSync(join(dir, "pi-peak-warden.json"), JSON.stringify({ loopMode: "observe" }));
+  assert.equal(loadConfig(dir).loopMode, "observe");
+  writeFileSync(
+    join(dir, "pi-peak-warden.json"),
+    JSON.stringify({ loopMode: "invalid", garbledLimit: 1 }),
+  );
+  assert.deepEqual(loadConfig(dir), { garbledLimit: 1 });
 });
 
 test("garbledLimit configuration is read from the agent config file", () => {

@@ -57,6 +57,10 @@ function pickEarliest(a, b) {
   return a.priority <= b.priority ? a : b;
 }
 
+function loopModeOf(options) {
+  return options && options.loopMode === "truncate" ? "truncate" : "observe";
+}
+
 function blockKind(block) {
   if (!block || typeof block !== "object") return null;
   if (block.type === "text" && typeof block.text === "string") return "text";
@@ -94,6 +98,7 @@ export function cleanAssistantMessage(message, options) {
   }
 
   const limit = garbledLimitOf(options || {});
+  const loopMode = loopModeOf(options || {});
   const segments = [];
   const kindByIndex = new Map();
   let combined = "";
@@ -150,6 +155,7 @@ export function cleanAssistantMessage(message, options) {
     });
   }
 
+  let loopCut = null;
   const detectors = {
     text: { det: createDegenerationDetector(), records: [], offset: 0, found: null },
     thinking: { det: createDegenerationDetector(), records: [], offset: 0, found: null },
@@ -172,7 +178,7 @@ export function cleanAssistantMessage(message, options) {
         blockIndex: at.blockIndex,
         local: at.local,
       };
-      cut = pickEarliest(cut, state.found);
+      loopCut = pickEarliest(loopCut, state.found);
     }
   }
   for (const state of Object.values(detectors)) {
@@ -186,8 +192,9 @@ export function cleanAssistantMessage(message, options) {
       blockIndex: at.blockIndex,
       local: at.local,
     };
-    cut = pickEarliest(cut, state.found);
+    loopCut = pickEarliest(loopCut, state.found);
   }
+  if (loopCut && loopMode === "truncate") cut = pickEarliest(cut, loopCut);
 
   const codes = [];
   let changed = false;
@@ -253,6 +260,7 @@ export function cleanAssistantMessage(message, options) {
     }
     if (removedAny && cut.code !== "garbled") addCode(codes, "garbled_removed");
   }
+  if (loopCut) addCode(codes, "loop");
 
   return {
     message: changed ? { ...message, content: nextContent } : message,
@@ -333,8 +341,7 @@ export function classifyAssistantEnd(message) {
   if (kind === "length") {
     addCode(codes, "truncated");
   } else if (kind === "stop") {
-    if (hasTools) addCode(codes, "bad_finish");
-    else if (!visible) addCode(codes, "silent_stop");
+    if (!hasTools && !visible) addCode(codes, "silent_stop");
   } else if (kind === "toolUse") {
     if (!hasTools) addCode(codes, "bad_finish");
   } else if (kind === "error") {

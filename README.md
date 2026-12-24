@@ -2,15 +2,15 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A zero-dependency Pi extension that cleans leaked DSML/control tags, garbled characters, and repetition loops from assistant messages at `message_end`, and rescues completed turns that end on a trailing DSML leak with zero tool calls at `turn_end`.
+A zero-dependency Pi extension that cleans leaked DSML/control tags and garbled characters from assistant messages at `message_end`, observes repetition loops (with optional truncation), and rescues completed turns that end on a trailing DSML leak with zero tool calls at `turn_end`.
 
 ## Features
 
 - **DSML/control-tag leak cleanup.** Detects leaked DSML markers in assistant `text` and `thinking` blocks, including markers split across content blocks. Truncates at the earliest leak point, keeps the clean prefix, and drops later assistant prose in the same message. A trailing legal marker prefix such as `<DS` is not truncated.
 - **Garbled character cleanup.** Removes illegal control/replacement characters up to `garbledLimit` (default `2`); exceeding the limit truncates at the offending character.
-- **Repetition loop cleanup.** Detects 3 repeated sentences (at least 24 characters) and repeated 6/8/12-word n-gram degeneration, then truncates before the repeated occurrence while keeping the clean prefix.
-- **Visible truncation marker.** Every truncation adds a fixed assistant-visible text marker `[pi-peak-warden: truncated:<code>]` (`dsml_leak`, `garbled`, `loop`). Truncation is never silently presented as a normal complete reply.
-- **End-state classification.** Classifies `stop`, `length`, `toolUse`, `aborted`, `error`, and related stop reasons; logs `silent_stop` (normal stop with no visible text), `truncated` (`length` / `max_tokens`), and abnormal endings. It only classifies and logs; it does not change stop semantics.
+- **Repetition loop detection.** Detects 3 repeated sentences (at least 24 characters) and repeated 6/8/12-word n-gram degeneration. By default (`loopMode: "observe"`) it only logs the `loop` code and leaves the message unchanged; only explicit `loopMode: "truncate"` truncates before the earliest repeated occurrence while keeping the clean prefix.
+- **Visible truncation marker.** Every truncation adds a fixed assistant-visible text marker `[pi-peak-warden: truncated:<code>]` (`dsml_leak`, `garbled`, or `loop` in truncate mode). Truncation is never silently presented as a normal complete reply.
+- **End-state classification.** Classifies `stop`, `length`, `toolUse`, `aborted`, `error`, and related stop reasons; logs `silent_stop` (normal stop with no visible text and no tool calls), `truncated` (`length` / `max_tokens`), and abnormal endings. A normal `stop` carrying valid tool calls is not flagged as `bad_finish`; `toolUse` without tool calls still is. It only classifies and logs; it does not change stop semantics.
 - **Bad tool call classification.** Classifies structurally malformed tool calls for logging without changing tool call arguments or deleting tool calls.
 - **Turn-end DSML continuation rescue.** On `turn_end`, when a completed assistant turn has zero tool calls and a trailing DSML leak (raw DSML text or the `[pi-peak-warden: truncated:dsml_leak]` marker), the extension proposes one hidden `custom_message` with `continue: true` to ask for the next step. It is a fallback for uncovered routing only and does not repair history. It never triggers for mid-message markers, empty turns, tool calls, aborted/error endings, or `length`/`max_tokens` truncation. Consecutive rescues are capped by `maxRescueAttempts` (default `3`; `0` disables sending and only logs detection).
 - **User input backoff.** The extension observes Pi's `input` event and pending queued messages at `turn_end`, and backs off instead of rescuing when the user types or has queued input.
@@ -51,6 +51,7 @@ Create `pi-peak-warden.json` in the Pi agent directory (`$PI_CODING_AGENT_DIR` i
 ```json
 {
   "garbledLimit": 2,
+  "loopMode": "observe",
   "maxRescueAttempts": 3,
   "continuationText": "请继续下一步。"
 }
@@ -59,6 +60,7 @@ Create `pi-peak-warden.json` in the Pi agent directory (`$PI_CODING_AGENT_DIR` i
 | Option | Default | Description |
 | --- | --- | --- |
 | `garbledLimit` | `2` | Number of illegal control/replacement characters tolerated (and removed). Exceeding the limit truncates the message with the `garbled` marker. |
+| `loopMode` | `observe` | `observe` logs `loop` without changing the message or dropping content; only explicit `truncate` hard-truncates at the earliest loop hit and appends the `loop` marker. Because Pi updates the finalized assistant message in place at `message_end`, truncation rewrites persisted history; keep `observe` unless truncation is required. Invalid values fall back to `observe`. |
 | `maxRescueAttempts` | `3` | Maximum consecutive `turn_end` rescue attempts in a session before logging `give_up` and sending no more. `0` disables rescue sending and only logs detection. Resets after tool calls, normal progress, or a new user message. |
 | `continuationText` | `请继续下一步。` | Neutral, short continuation message sent as a hidden extension message when a rescue triggers. |
 
@@ -88,7 +90,7 @@ Log codes:
 - Turn-end rescue uses Pi's `turn_end` boundary proposal: it appends an extension-authored `custom_message` and sets `continue: true`. It does not rewrite the persisted assistant message, its `stopReason`, or earlier history.
 - User typing is observed through Pi's `input` event (including mid-run `steer` / `followUp`) and pending queued messages at `turn_end`; aborts are observed through the turn outcome, `stopReason`, and abort signal. Hosts that emit none of these signals provide no observable typing surface.
 - End classification only logs; it leaves `stopReason` and message control flow unchanged.
-- When Pi receives a replacement message at `message_end`, the finalized assistant message is updated in place before persistence and later tool execution. This extension preserves the message role and all original fields and only changes text/thinking blocks plus the visible marker; tool call blocks and arguments are passed through unchanged.
+- When Pi receives a replacement message at `message_end`, the finalized assistant message is updated in place before persistence and later tool execution. Because of this in-place update, any truncation rewrites persisted history, so repetition loops default to log-only `observe` mode. When truncating, this extension preserves the message role and all original fields and only changes text/thinking blocks plus the visible marker; tool call blocks and arguments are passed through unchanged.
 - Marker text is part of assistant content on subsequent runs; no special stripping is performed.
 - There is no log rotation or UI notification.
 

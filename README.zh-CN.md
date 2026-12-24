@@ -2,15 +2,15 @@
 
 [English](README.md) | 简体中文
 
-零外部运行时依赖的 Pi 扩展：在 `message_end` 清洗助手消息中泄漏的 DSML/控制标签、乱码字符和复读退化，并在 `turn_end` 对“末尾 DSML 泄漏且零工具调用”的已完成回合发起一次中性续跑救援。
+零外部运行时依赖的 Pi 扩展：在 `message_end` 清洗助手消息中泄漏的 DSML/控制标签与乱码字符，观察复读退化（可选硬截断），并在 `turn_end` 对“末尾 DSML 泄漏且零工具调用”的已完成回合发起一次中性续跑救援。
 
 ## 功能
 
 - **DSML/控制标签泄漏清洗。** 检测助手 `text` 与 `thinking` 内容块中的 DSML 泄漏标记，支持跨内容块拼接检测。从最早泄漏点截断所在文本块，保留干净前缀，并丢弃同消息后续助手正文。尾端仅是合法前缀（例如 `<DS`）时不会误截。
 - **非法字符清洗。** 删除非法控制字符/替换字符，容忍次数由 `garbledLimit` 控制（默认 `2`）；超过阈值时在越界字符处截断。
-- **复读退化清洗。** 检测 3 次重复句（单句至少 24 字符）以及 6/8/12-word n-gram 复读；命中时截断到重复命中点之前，保留干净前缀。
-- **可见截断标记。** 任何截断都会追加固定助手可见标记 `[pi-peak-warden: truncated:<code>]`（`dsml_leak`、`garbled`、`loop`），不会把截断静默伪装成正常完整回复。
-- **结束状态分类。** 识别 `stop`、`length`、`toolUse`、`aborted`、`error` 等 `stopReason`；对 `silent_stop`（空可见正文但正常 `stop`）、`truncated`（`length` / `max_tokens`）及异常结束分类并记日志。只分类和记日志，不改变结束语义。
+- **复读退化检测。** 检测 3 次重复句（单句至少 24 字符）以及 6/8/12-word n-gram 复读。默认（`loopMode: "observe"`）只记录 `loop` 日志码，不改消息、不丢内容；仅显式 `loopMode: "truncate"` 时才从最早命中点截断并保留干净前缀。
+- **可见截断标记。** 任何截断都会追加固定助手可见标记 `[pi-peak-warden: truncated:<code>]`（`dsml_leak`、`garbled`，以及 truncate 模式下的 `loop`），不会把截断静默伪装成正常完整回复。
+- **结束状态分类。** 识别 `stop`、`length`、`toolUse`、`aborted`、`error` 等 `stopReason`；对 `silent_stop`（无可见正文且无工具调用的正常 `stop`）、`truncated`（`length` / `max_tokens`）及异常结束分类并记日志。`stop` 携带合法工具调用属正常结束，不判 `bad_finish`；`toolUse` 但无工具调用仍判 `bad_finish`。只分类和记日志，不改变结束语义。
 - **坏工具调用分类。** 对结构异常的工具调用做纯函数分类并记日志，不改参数、不删除工具调用。
 - **回合结束 DSML 续跑救援。** 在 `turn_end` 中，当已完成的助手回合零工具调用且消息末尾区域含 DSML 标记（原始 DSML 文本或 `[pi-peak-warden: truncated:dsml_leak]` 标记）时，扩展提议追加一条隐藏的 `custom_message` 并设置 `continue: true`，请求继续下一步。它只作为未覆盖路由的保险，不治历史污染。正文中间标记、空回合、有工具调用、取消/中止、错误以及 `length`/`max_tokens` 截断一律不触发。连续救援次数受 `maxRescueAttempts` 限制（默认 `3`；`0` 关闭发送，仅记录检测）。
 - **用户输入退避。** 扩展监听 Pi 的 `input` 事件以及 `turn_end` 时的待处理队列；用户打字或已有排队输入时退避，不续跑。
@@ -51,6 +51,7 @@ pi install .
 ```json
 {
   "garbledLimit": 2,
+  "loopMode": "observe",
   "maxRescueAttempts": 3,
   "continuationText": "请继续下一步。"
 }
@@ -59,6 +60,7 @@ pi install .
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `garbledLimit` | `2` | 可容忍并删除的非法控制/替换字符数量；超过即在越界字符处截断并标记 `garbled`。 |
+| `loopMode` | `observe` | `observe` 只记录 `loop`，不改消息也不丢弃内容；仅显式 `truncate` 才从最早复读命中点硬截断并追加 `loop` 标记。由于 Pi 会在 `message_end` 原地更新最终助手消息，截断会改写已持久化历史；除非确需截断，保持 `observe`。非法值回退为 `observe`。 |
 | `maxRescueAttempts` | `3` | 同一会话连续 `turn_end` 救援尝试上限；达到上限后记录 `give_up` 且不再发送。`0` 关闭续跑发送，仅记录检测。出现工具调用、正常推进或用户新消息后重置。 |
 | `continuationText` | `请继续下一步。` | 触发救援时以隐藏扩展消息发送的中性、简短续跑句。 |
 
@@ -88,7 +90,7 @@ pi install .
 - 回合结束救援使用 Pi 的 `turn_end` 边界提议：追加扩展编写的 `custom_message` 并设置 `continue: true`。它不改写已持久化的助手消息、`stopReason` 或更早的历史消息。
 - 用户打字通过 Pi 的 `input` 事件（含流式期间的 `steer` / `followUp`）以及 `turn_end` 时的待处理队列观测；中止通过回合结果、`stopReason` 与中止信号观测。不完全发出这些信号的主机没有可观测的打字面。
 - 结束状态只分类记日志，不修改 `stopReason` 或消息控制流。
-- Pi 在 `message_end` 收到替换消息后，会在持久化和后续工具执行前原地更新最终助手消息。本扩展保留消息 role 与所有原有字段，只修改需要清洗的 text/thinking 内容块与可见标记；工具调用内容块和参数原样保留。
+- Pi 在 `message_end` 收到替换消息后，会在持久化和后续工具执行前原地更新最终助手消息。由于该原地更新会改写持久化历史，复读默认采用只记日志的 `observe` 模式。需要截断时，本扩展保留消息 role 与所有原有字段，只修改需要清洗的 text/thinking 内容块与可见标记；工具调用内容块和参数原样保留。
 - 截断标记会作为助手正文保留，后续运行不会专门剥离。
 - 当前没有日志轮转或 UI 通知。
 
