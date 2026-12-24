@@ -279,7 +279,7 @@ function contentHasToolCall(content) {
   return content.some((block) => block && typeof block === "object" && block.type === "toolCall");
 }
 
-function normalizeStopKind(stopReason, rawStopReason) {
+export function normalizeStopKind(stopReason, rawStopReason) {
   const stop = typeof stopReason === "string" ? stopReason.trim().toLowerCase() : "";
   const raw = typeof rawStopReason === "string" ? rawStopReason.trim().toLowerCase() : "";
   if (stop === "error" || raw === "error") return "error";

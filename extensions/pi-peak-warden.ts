@@ -5,7 +5,14 @@ import {
   classifyAssistantEnd,
   classifyToolCalls,
   cleanAssistantMessage,
+  normalizeStopKind,
 } from "../lib/message-guard.ts";
+import {
+  continuationTextOf,
+  hasToolCalls,
+  hasTrailingDsmlLeak,
+  maxRescueAttemptsOf,
+} from "../lib/turn-rescue.ts";
 
 export const CONFIG_FILENAME = "pi-peak-warden.json";
 export const LOG_FILENAME = "pi-peak-warden.jsonl";
@@ -23,6 +30,12 @@ export function loadConfig(agentDir) {
     const config = {};
     if (typeof raw.garbledLimit === "number" && Number.isFinite(raw.garbledLimit) && raw.garbledLimit >= 0) {
       config.garbledLimit = raw.garbledLimit;
+    }
+    if (typeof raw.maxRescueAttempts === "number" && Number.isFinite(raw.maxRescueAttempts) && raw.maxRescueAttempts >= 0) {
+      config.maxRescueAttempts = Math.floor(raw.maxRescueAttempts);
+    }
+    if (typeof raw.continuationText === "string" && raw.continuationText.trim() !== "") {
+      config.continuationText = raw.continuationText;
     }
     return config;
   } catch {
@@ -66,6 +79,19 @@ function buildRecord(status, code, codes, meta) {
   return record;
 }
 
+function buildTurnEndRecord(kind, status, code, attempt, meta) {
+  const record = {
+    time: new Date().toISOString(),
+    kind,
+    code,
+    attempt,
+    status,
+  };
+  if (meta.model !== undefined) record.model = meta.model;
+  if (meta.provider !== undefined) record.provider = meta.provider;
+  return record;
+}
+
 function appendLog(logPath, record) {
   try {
     mkdirSync(dirname(logPath), { recursive: true });
@@ -78,6 +104,110 @@ function appendLog(logPath, record) {
 }
 
 export default function piPeakWarden(pi) {
+  let rescueAttempts = 0;
+  let userIntervened = false;
+
+  pi.on("session_start", () => {
+    rescueAttempts = 0;
+    userIntervened = false;
+  });
+
+  pi.on("input", (event, ctx) => {
+    try {
+      if (!event || typeof event !== "object") return;
+      if (event.source === "extension") return;
+      const midRun = event.streamingBehavior !== undefined || (ctx && typeof ctx.isIdle === "function" && ctx.isIdle() === false);
+      rescueAttempts = 0;
+      if (midRun) userIntervened = true;
+    } catch {}
+  });
+
+  pi.on("turn_end", (event, ctx) => {
+    let logPath = null;
+    try {
+      logPath = join(resolveAgentDir(), LOG_FILENAME);
+    } catch {}
+
+    let meta = {};
+    try {
+      meta = readMeta(event && event.message, ctx);
+    } catch {}
+
+    try {
+      if (!event || typeof event !== "object") return;
+      const message = event.message;
+      if (!message || typeof message !== "object" || message.role !== "assistant") return;
+
+      const config = loadConfig(resolveAgentDir());
+      const maxAttempts = maxRescueAttemptsOf(config);
+      const toolResults = Array.isArray(event.toolResults) ? event.toolResults : [];
+      const outcome = typeof event.outcome === "string" ? event.outcome : "completed";
+      const stopKind = normalizeStopKind(message.stopReason, message.rawStopReason);
+      const pendingMessages =
+        (event.context && Array.isArray(event.context.pendingMessages) && event.context.pendingMessages.length > 0) ||
+        (ctx && typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages());
+      const aborted = outcome === "aborted" || stopKind === "aborted" || Boolean(ctx && ctx.signal && ctx.signal.aborted);
+
+      if (userIntervened || pendingMessages) {
+        rescueAttempts = 0;
+        userIntervened = false;
+        return;
+      }
+
+      const hasTools = toolResults.length > 0 || hasToolCalls(message);
+      if (hasTools) {
+        rescueAttempts = 0;
+        return;
+      }
+
+      if (aborted || outcome === "error" || stopKind !== "stop") return;
+      if (!hasTrailingDsmlLeak(message)) {
+        rescueAttempts = 0;
+        return;
+      }
+
+      if (maxAttempts === 0) {
+        if (logPath) appendLog(logPath, buildTurnEndRecord("turn_end_rescue", "disabled", "dsml_leak", rescueAttempts, meta));
+        return;
+      }
+
+      if (rescueAttempts >= maxAttempts) {
+        if (logPath) appendLog(logPath, buildTurnEndRecord("give_up", "exhausted", "dsml_leak", rescueAttempts, meta));
+        return;
+      }
+
+      rescueAttempts += 1;
+      const continuationText = continuationTextOf(config);
+      if (logPath) appendLog(logPath, buildTurnEndRecord("turn_end_rescue", "sent", "dsml_leak", rescueAttempts, meta));
+      const entries = Array.isArray(event.entries) ? event.entries : [];
+      return {
+        entries: [
+          ...entries,
+          {
+            type: "custom_message",
+            customType: "pi-peak-warden-rescue",
+            content: continuationText,
+            display: false,
+            details: { code: "dsml_leak", attempt: rescueAttempts },
+          },
+        ],
+        continue: true,
+      };
+    } catch (error) {
+      const record = buildTurnEndRecord("error", "error", "internal_error", rescueAttempts, meta);
+      if (error && typeof error === "object" && typeof error.name === "string" && error.name) {
+        record.errorName = error.name;
+      }
+      if (logPath) appendLog(logPath, record);
+      else {
+        try {
+          console.error("[pi-peak-warden] log_write_failed code=internal_error");
+        } catch {}
+      }
+      return;
+    }
+  });
+
   pi.on("message_end", (event, ctx) => {
     let logPath = null;
     try {
