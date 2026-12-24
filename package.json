@@ -1,0 +1,39 @@
+{
+  "name": "@shawn-svan/pi-peak-warden",
+  "version": "0.1.0",
+  "description": "Pi extension that cleans leaked DSML tags, garbled characters, and repetition loops from assistant messages at message_end.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "guard"
+  ],
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SHAWNSVAN/pi-peak-warden.git"
+  },
+  "homepage": "https://github.com/SHAWNSVAN/pi-peak-warden#readme",
+  "bugs": {
+    "url": "https://github.com/SHAWNSVAN/pi-peak-warden/issues"
+  },
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./extensions/pi-peak-warden.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "files": [
+    "extensions",
+    "lib",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

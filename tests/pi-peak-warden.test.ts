@@ -1,0 +1,544 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  DSML_RE,
+  isMarkerPrefix,
+  scanChunk,
+  truncationMarker,
+} from "../lib/text-guard.ts";
+import {
+  classifyAssistantEnd,
+  classifyToolCalls,
+  cleanAssistantMessage,
+} from "../lib/message-guard.ts";
+import wardenExtension from "../extensions/pi-peak-warden.ts";
+
+function assistant(overrides = {}) {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "Hello world" }],
+    api: "mock",
+    provider: "mock-provider",
+    model: "mock-model",
+    usage: { input: 1, output: 1, total: 2 },
+    stopReason: "stop",
+    timestamp: 123,
+    ...overrides,
+  };
+}
+
+function setup() {
+  let handler;
+  const pi = {
+    on(name, fn) {
+      if (name === "message_end") handler = fn;
+    },
+  };
+  wardenExtension(pi);
+  assert.equal(typeof handler, "function");
+  return handler;
+}
+
+function freshAgentDir() {
+  return mkdtempSync(join(tmpdir(), "pi-peak-warden-test-"));
+}
+
+function readLog(dir) {
+  const path = join(dir, "pi-peak-warden.jsonl");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function withEnv(dir, fn) {
+  const old = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    return fn();
+  } finally {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+  }
+}
+
+function assertIdempotent(message, options) {
+  const first = cleanAssistantMessage(message, options);
+  const second = cleanAssistantMessage(first.message, options);
+  assert.equal(second.changed, false);
+  assert.equal(second.message, first.message);
+  assert.deepEqual(second.message, first.message);
+  return first;
+}
+
+test("DSML leak in text truncates the block, drops later text, and keeps tool calls", () => {
+  const toolCall = { type: "toolCall", id: "call-1", name: "read", arguments: { path: "a" } };
+  const message = assistant({
+    content: [
+      { type: "text", text: "clean prefix <|DSML|>LEAK_SECRET", textSignature: "sig" },
+      { type: "text", text: "AFTER_SECRET" },
+      toolCall,
+    ],
+    stopReason: "length",
+  });
+  const snapshot = structuredClone(message);
+  const first = assertIdempotent(message);
+  assert.equal(first.changed, true);
+  assert.equal(first.truncated, true);
+  assert.equal(first.truncationCode, "dsml_leak");
+  assert.deepEqual(first.codes, ["dsml_leak"]);
+  assert.deepEqual(message, snapshot);
+  assert.equal(first.message.role, "assistant");
+  assert.equal(first.message.stopReason, "length");
+  assert.equal(first.message.content.length, 2);
+  assert.equal(first.message.content[0].type, "text");
+  assert.equal(first.message.content[0].textSignature, "sig");
+  assert.equal(
+    first.message.content[0].text,
+    `clean prefix ${truncationMarker("dsml_leak")}`,
+  );
+  assert.deepEqual(first.message.content[1], toolCall);
+  const serialized = JSON.stringify(first.message);
+  assert.ok(!serialized.includes("DSML"));
+  assert.ok(!serialized.includes("AFTER_SECRET"));
+  assert.ok(!serialized.includes("LEAK_SECRET"));
+});
+
+test("DSML leak in thinking truncates and inserts a visible text marker", () => {
+  const toolCall = { type: "toolCall", id: "c1", name: "x", arguments: {} };
+  const message = assistant({
+    content: [
+      { type: "thinking", thinking: "plan <｜DSML｜> HIDDEN_TAIL", thinkingSignature: "ts" },
+      { type: "text", text: "LATER_TEXT" },
+      toolCall,
+    ],
+  });
+  const first = assertIdempotent(message);
+  assert.equal(first.truncated, true);
+  assert.equal(first.truncationCode, "dsml_leak");
+  assert.equal(first.message.content[0].type, "thinking");
+  assert.equal(first.message.content[0].thinkingSignature, "ts");
+  assert.equal(first.message.content[0].thinking, "plan ");
+  assert.deepEqual(first.message.content[1], {
+    type: "text",
+    text: truncationMarker("dsml_leak"),
+  });
+  assert.deepEqual(first.message.content[2], toolCall);
+  const serialized = JSON.stringify(first.message);
+  assert.ok(!serialized.includes("DSML"));
+  assert.ok(!serialized.includes("LATER_TEXT"));
+});
+
+test("DSML marker split across content blocks is detected at the earliest point", () => {
+  const message = assistant({
+    content: [
+      { type: "text", text: "prefix <|DS" },
+      { type: "thinking", thinking: "ML|> split leak TAIL" },
+      { type: "text", text: "AFTER" },
+    ],
+  });
+  const first = assertIdempotent(message);
+  assert.equal(first.truncated, true);
+  assert.equal(first.truncationCode, "dsml_leak");
+  assert.equal(first.message.content.length, 1);
+  assert.equal(
+    first.message.content[0].text,
+    `prefix ${truncationMarker("dsml_leak")}`,
+  );
+  assert.ok(!JSON.stringify(first.message).includes("split leak"));
+});
+
+test("DSML in a later block drops only later prose and keeps earlier blocks", () => {
+  const message = assistant({
+    content: [
+      { type: "text", text: "earlier clean" },
+      { type: "thinking", thinking: "mid <\u200BDSML> bad" },
+      { type: "text", text: "after" },
+    ],
+  });
+  const first = assertIdempotent(message);
+  assert.equal(first.message.content.length, 3);
+  assert.equal(first.message.content[0].text, "earlier clean");
+  assert.equal(first.message.content[1].thinking, "mid ");
+  assert.deepEqual(first.message.content[2], {
+    type: "text",
+    text: truncationMarker("dsml_leak"),
+  });
+});
+
+test("trailing legal DSML prefix is not false-truncated", () => {
+  assert.equal(isMarkerPrefix("<DS"), true);
+  assert.equal(isMarkerPrefix("< / | DS"), true);
+  assert.equal(isMarkerPrefix("<DSML"), true);
+  assert.equal(isMarkerPrefix("<DSM"), true);
+  assert.equal(isMarkerPrefix("<DX"), false);
+  assert.equal(DSML_RE.test("hello <DS"), false);
+  for (const text of ["hello <DS", "hello <|D", "hello < / DS", "hello DSML"]) {
+    const message = assistant({ content: [{ type: "text", text }] });
+    const result = assertIdempotent(message);
+    assert.equal(result.changed, false);
+    assert.equal(result.message, message);
+  }
+  assert.deepEqual(scanChunk("", "hello <DS", false), {
+    out: "hello ",
+    held: "<DS",
+    leak: false,
+  });
+  assert.deepEqual(scanChunk("", "hello <DS", true), {
+    out: "hello <DS",
+    held: "",
+    leak: false,
+  });
+});
+
+test("garbled characters are removed up to the limit and truncate beyond it", () => {
+  const removed = cleanAssistantMessage(assistant({
+    content: [{ type: "text", text: "a\uFFFD\u0001b" }],
+  }));
+  assert.equal(removed.changed, true);
+  assert.equal(removed.truncated, false);
+  assert.equal(removed.message.content[0].text, "ab");
+  assert.deepEqual(removed.codes, ["garbled_removed"]);
+  assert.equal(cleanAssistantMessage(removed.message).changed, false);
+
+  const truncatedMessage = assistant({
+    content: [
+      { type: "text", text: "clean\uFFFD" },
+      { type: "text", text: "middle\u0001\uFFFDTAIL_SECRET" },
+    ],
+  });
+  const cut = assertIdempotent(truncatedMessage);
+  assert.equal(cut.changed, true);
+  assert.equal(cut.truncated, true);
+  assert.equal(cut.truncationCode, "garbled");
+  assert.equal(cut.message.content.length, 2);
+  assert.equal(cut.message.content[0].text, "clean");
+  assert.equal(
+    cut.message.content[1].text,
+    `middle${truncationMarker("garbled")}`,
+  );
+  assert.ok(!JSON.stringify(cut.message).includes("TAIL_SECRET"));
+
+  const zero = cleanAssistantMessage(
+    assistant({ content: [{ type: "text", text: "abc\uFFFDtail" }] }),
+    { garbledLimit: 0 },
+  );
+  assert.equal(zero.truncated, true);
+  assert.equal(zero.truncationCode, "garbled");
+  assert.equal(zero.message.content[0].text, `abc${truncationMarker("garbled")}`);
+});
+
+test("repetition loop truncates repeated sentences preserving two clean copies", () => {
+  const phrase = "This is a repeated sentence for the loop test. ";
+  const message = assistant({
+    content: [{ type: "text", text: phrase.repeat(3) + "TAIL_SECRET" }],
+  });
+  const first = assertIdempotent(message);
+  assert.equal(first.truncated, true);
+  assert.equal(first.truncationCode, "loop");
+  assert.equal(first.message.content[0].text, `${phrase.repeat(2)}${truncationMarker("loop")}`);
+  assert.ok(!JSON.stringify(first.message).includes("TAIL_SECRET"));
+});
+
+test("6/8/12-word n-gram loops truncate at the third occurrence", () => {
+  for (const words of [
+    ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
+    ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"],
+    ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12"],
+  ]) {
+    const phrase = `${words.join(" ")} `;
+    const message = assistant({
+      content: [{ type: "text", text: phrase.repeat(3) + "TAIL_SECRET" }],
+    });
+    const first = assertIdempotent(message);
+    assert.equal(first.truncated, true, `n=${words.length}`);
+    assert.equal(first.truncationCode, "loop");
+    assert.equal(first.message.content[0].text, `${phrase.repeat(2)}${truncationMarker("loop")}`);
+    assert.ok(!JSON.stringify(first.message).includes("TAIL_SECRET"));
+  }
+});
+
+test("loop detection spans content blocks and reasoning blocks", () => {
+  const phrase = "A repeated thought sentence long enough for detection. ";
+  const message = assistant({
+    content: [
+      { type: "thinking", thinking: phrase.repeat(2) },
+      { type: "thinking", thinking: phrase + "THINKING_TAIL" },
+      { type: "text", text: "AFTER_THINKING" },
+    ],
+  });
+  const first = assertIdempotent(message);
+  assert.equal(first.truncated, true);
+  assert.equal(first.truncationCode, "loop");
+  assert.equal(first.message.content[0].thinking, phrase.repeat(2));
+  assert.equal(first.message.content[1].thinking, "");
+  assert.deepEqual(first.message.content[2], {
+    type: "text",
+    text: truncationMarker("loop"),
+  });
+  assert.ok(!JSON.stringify(first.message).includes("AFTER_THINKING"));
+});
+
+test("clean assistant message and non-assistant messages are unchanged", () => {
+  const clean = assistant();
+  const result = assertIdempotent(clean);
+  assert.equal(result.changed, false);
+  assert.equal(result.message, clean);
+  assert.equal(result.codes.length, 0);
+
+  for (const role of ["user", "toolResult", "custom", "system"]) {
+    const message = {
+      role,
+      content: [{ type: "text", text: "leak <|DSML|> text" }],
+    };
+    const snapshot = structuredClone(message);
+    const r = cleanAssistantMessage(message);
+    assert.equal(r.changed, false);
+    assert.equal(r.message, message);
+    assert.deepEqual(message, snapshot);
+  }
+});
+
+test("end state classification recognizes stop, silent stop, length, tool use, and failures", () => {
+  assert.deepEqual(classifyAssistantEnd(assistant()), { kind: "stop", codes: [] });
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ content: [{ type: "text", text: "  " }] })),
+    { kind: "stop", codes: ["silent_stop"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ content: [{ type: "thinking", thinking: "x" }] })),
+    { kind: "stop", codes: ["silent_stop"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({
+      content: [{ type: "toolCall", id: "1", name: "x", arguments: {} }],
+      stopReason: "stop",
+    })),
+    { kind: "stop", codes: ["bad_finish"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ stopReason: "length", content: [{ type: "text", text: "x" }] })),
+    { kind: "length", codes: ["truncated"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({
+      stopReason: "stop",
+      rawStopReason: "max_tokens",
+      content: [{ type: "text", text: "x" }],
+    })),
+    { kind: "length", codes: ["truncated"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({
+      content: [{ type: "toolCall", id: "1", name: "x", arguments: {} }],
+      stopReason: "toolUse",
+    })),
+    { kind: "toolUse", codes: [] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ stopReason: "toolUse" })),
+    { kind: "toolUse", codes: ["bad_finish"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ stopReason: "aborted" })),
+    { kind: "aborted", codes: ["finish_aborted"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ stopReason: "error" })),
+    { kind: "error", codes: ["finish_error"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ stopReason: "deferred" })),
+    { kind: "deferred", codes: ["bad_finish"] },
+  );
+  assert.deepEqual(
+    classifyAssistantEnd(assistant({ stopReason: "weird" })),
+    { kind: "unknown", codes: ["bad_finish"] },
+  );
+});
+
+test("bad tool calls are classified but never modified", () => {
+  const content = [
+    { type: "toolCall", id: "1", name: "x", arguments: null },
+    { type: "toolCall", id: "2", name: "", arguments: {} },
+  ];
+  assert.deepEqual(classifyToolCalls(content), ["tool_bad_json", "tool_unknown"]);
+  assert.deepEqual(
+    classifyToolCalls([{ type: "toolCall", id: "3", name: "known", arguments: {} }], {
+      toolDefs: { known: { required: ["path"] } },
+    }),
+    ["tool_missing_required"],
+  );
+  const message = assistant({ content, stopReason: "toolUse" });
+  const snapshot = structuredClone(message);
+  const result = cleanAssistantMessage(message);
+  assert.equal(result.changed, false);
+  assert.deepEqual(result.message.content, snapshot.content);
+});
+
+test("message_end handler bypasses non-assistant messages without logging", () => {
+  const handler = setup();
+  for (const role of ["user", "toolResult", "custom"]) {
+    const dir = freshAgentDir();
+    withEnv(dir, () => {
+      const result = handler({
+        type: "message_end",
+        message: { role, content: [{ type: "text", text: "leak <|DSML|> BODY" }] },
+      });
+      assert.equal(result, undefined);
+      assert.deepEqual(readLog(dir), []);
+    });
+  }
+});
+
+test("message_end handler returns undefined for clean assistant messages", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  withEnv(dir, () => {
+    const message = assistant();
+    const result = handler({ type: "message_end", message });
+    assert.equal(result, undefined);
+    assert.deepEqual(readLog(dir), []);
+  });
+});
+
+test("message_end handler cleans, logs metadata without body, and is idempotent", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  const message = assistant({
+    content: [{ type: "text", text: "prefix <|DSML|> BODY_SECRET" }],
+    model: "model-x",
+    provider: "provider-x",
+  });
+  withEnv(dir, () => {
+    const result = handler({ type: "message_end", message });
+    assert.equal(result.message.role, "assistant");
+    assert.equal(result.message.stopReason, "stop");
+    assert.ok(result.message.content[0].text.includes(truncationMarker("dsml_leak")));
+    const logText = readFileSync(join(dir, "pi-peak-warden.jsonl"), "utf8");
+    const lines = logText.trim().split("\n");
+    assert.equal(lines.length, 1);
+    assert.ok(!logText.includes("BODY_SECRET"));
+    assert.ok(!logText.includes("DSML"));
+    const record = JSON.parse(lines[0]);
+    assert.equal(record.code, "dsml_leak");
+    assert.equal(record.status, "cleaned");
+    assert.equal(record.model, "model-x");
+    assert.equal(record.provider, "provider-x");
+    assert.ok(!Number.isNaN(Date.parse(record.time)));
+    assert.ok(!JSON.stringify(record).includes("prefix"));
+
+    const second = handler({ type: "message_end", message: result.message });
+    assert.equal(second, undefined);
+    assert.equal(readFileSync(join(dir, "pi-peak-warden.jsonl"), "utf8").trim().split("\n").length, 1);
+  });
+});
+
+test("message_end handler logs classification only for anomalous endings", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  withEnv(dir, () => {
+    const message = assistant({ content: [], stopReason: "stop" });
+    const result = handler({ type: "message_end", message });
+    assert.equal(result, undefined);
+    const records = readLog(dir);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].code, "silent_stop");
+    assert.equal(records[0].status, "logged");
+    assert.equal(records[0].model, "mock-model");
+    assert.equal(records[0].provider, "mock-provider");
+  });
+});
+
+test("message_end handler logs bad tool calls without rewriting the message", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  withEnv(dir, () => {
+    const message = assistant({
+      content: [{ type: "toolCall", id: "bad", name: "x", arguments: [] }],
+      stopReason: "toolUse",
+    });
+    const result = handler({ type: "message_end", message });
+    assert.equal(result, undefined);
+    const records = readLog(dir);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].code, "tool_bad_json");
+    assert.equal(records[0].status, "logged");
+  });
+});
+
+test("garbledLimit configuration is read from the agent config file", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  writeFileSync(join(dir, "pi-peak-warden.json"), JSON.stringify({ garbledLimit: 1 }));
+  withEnv(dir, () => {
+    const message = assistant({
+      content: [{ type: "text", text: "ab\uFFFD\uFFFDcd" }],
+    });
+    const result = handler({ type: "message_end", message });
+    assert.equal(result.message.content[0].text, `ab${truncationMarker("garbled")}`);
+    const records = readLog(dir);
+    assert.equal(records[0].code, "garbled");
+    assert.equal(records[0].status, "cleaned");
+  });
+});
+
+test("handler internal errors fail open and log a single error record without body", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  withEnv(dir, () => {
+    const message = {
+      role: "assistant",
+      model: "m",
+      provider: "p",
+    };
+    Object.defineProperty(message, "content", {
+      get() {
+        throw new Error("boom BODY_SECRET");
+      },
+    });
+    let result;
+    assert.doesNotThrow(() => {
+      result = handler({ type: "message_end", message });
+    });
+    assert.equal(result, undefined);
+    const records = readLog(dir);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].code, "internal_error");
+    assert.equal(records[0].status, "error");
+    assert.ok(!JSON.stringify(records[0]).includes("BODY_SECRET"));
+    assert.ok(!JSON.stringify(records[0]).includes("boom"));
+  });
+});
+
+test("log write failure never blocks message replacement", () => {
+  const handler = setup();
+  const dir = freshAgentDir();
+  const blocker = join(dir, "not-a-dir");
+  writeFileSync(blocker, "x");
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args.join(" "));
+  try {
+    withEnv(blocker, () => {
+      const message = assistant({
+        content: [{ type: "text", text: "bad <|DSML|> BODY_SECRET" }],
+      });
+      const result = handler({ type: "message_end", message });
+      assert.ok(result && result.message);
+      assert.ok(result.message.content[0].text.includes(truncationMarker("dsml_leak")));
+    });
+  } finally {
+    console.error = originalError;
+  }
+  assert.ok(errors.length >= 1);
+  assert.equal(errors.length, 1);
+  assert.ok(!errors[0].includes("BODY_SECRET"));
+  assert.ok(!errors[0].includes("\n"));
+});
