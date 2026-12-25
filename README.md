@@ -62,7 +62,7 @@ Create `pi-peak-warden.json` in the Pi agent directory (`$PI_CODING_AGENT_DIR` i
 | `garbledLimit` | `2` | Number of illegal control/replacement characters tolerated (and removed). Exceeding the limit truncates the message with the `garbled` marker. |
 | `loopMode` | `observe` | `observe` logs `loop` without changing the message or dropping content; only explicit `truncate` hard-truncates at the earliest loop hit and appends the `loop` marker. Because Pi updates the finalized assistant message in place at `message_end`, truncation rewrites persisted history; keep `observe` unless truncation is required. Invalid values fall back to `observe`. |
 | `maxRescueAttempts` | `3` | Maximum consecutive `turn_end` rescue attempts in a session before logging `give_up` and sending no more. `0` disables rescue sending and only logs detection. Resets after tool calls, normal progress, or a new user message. |
-| `continuationText` | `请继续下一步。` | Neutral, short continuation message sent as a hidden extension message when a rescue triggers. |
+| `continuationText` | `请继续下一步。` | Neutral, short continuation message sent as a hidden extension message when a rescue triggers. The sent content is prefixed with the `[AGENT-DISPATCH]` machine-origin marker. |
 
 Missing or malformed configuration falls back to defaults.
 

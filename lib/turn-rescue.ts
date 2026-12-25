@@ -1,6 +1,7 @@
 import { DSML_RE, truncationMarker } from "./text-guard.ts";
 
 export const DEFAULT_CONTINUATION_TEXT = "请继续下一步。";
+export const AGENT_DISPATCH_MARKER = "[AGENT-DISPATCH]";
 export const DEFAULT_MAX_RESCUE_ATTEMPTS = 3;
 const TRAILING_WINDOW_CHARS = 200;
 
@@ -14,6 +15,10 @@ export function continuationTextOf(options) {
   const v = options && options.continuationText;
   if (typeof v === "string" && v.trim().length > 0) return v.trim();
   return DEFAULT_CONTINUATION_TEXT;
+}
+
+export function rescueMessageContentOf(options) {
+  return `${AGENT_DISPATCH_MARKER} ${continuationTextOf(options)}`;
 }
 
 function textualContent(message) {

@@ -8,10 +8,10 @@ import {
   normalizeStopKind,
 } from "../lib/message-guard.ts";
 import {
-  continuationTextOf,
   hasToolCalls,
   hasTrailingDsmlLeak,
   maxRescueAttemptsOf,
+  rescueMessageContentOf,
 } from "../lib/turn-rescue.ts";
 
 export const CONFIG_FILENAME = "pi-peak-warden.json";
@@ -180,7 +180,7 @@ export default function piPeakWarden(pi) {
       }
 
       rescueAttempts += 1;
-      const continuationText = continuationTextOf(config);
+      const continuationContent = rescueMessageContentOf(config);
       if (logPath) appendLog(logPath, buildTurnEndRecord("turn_end_rescue", "sent", "dsml_leak", rescueAttempts, meta));
       const entries = Array.isArray(event.entries) ? event.entries : [];
       return {
@@ -189,7 +189,7 @@ export default function piPeakWarden(pi) {
           {
             type: "custom_message",
             customType: "pi-peak-warden-rescue",
-            content: continuationText,
+            content: continuationContent,
             display: false,
             details: { code: "dsml_leak", attempt: rescueAttempts },
           },

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { truncationMarker } from "../lib/text-guard.ts";
-import { DEFAULT_CONTINUATION_TEXT } from "../lib/turn-rescue.ts";
+import { AGENT_DISPATCH_MARKER, DEFAULT_CONTINUATION_TEXT } from "../lib/turn-rescue.ts";
 import wardenExtension from "../extensions/pi-peak-warden.ts";
 
 function assistant(overrides = {}) {
@@ -97,6 +97,8 @@ function markerMessage(overrides = {}) {
   });
 }
 
+const RESCUE_CONTENT = `${AGENT_DISPATCH_MARKER} ${DEFAULT_CONTINUATION_TEXT}`;
+
 test("turn_end trailing DSML marker with zero tools triggers a neutral continuation", () => {
   const { turn_end } = setupAll();
   const dir = freshAgentDir();
@@ -113,7 +115,7 @@ test("turn_end trailing DSML marker with zero tools triggers a neutral continuat
     const draft = result.entries[1];
     assert.equal(draft.type, "custom_message");
     assert.equal(draft.customType, "pi-peak-warden-rescue");
-    assert.equal(draft.content, DEFAULT_CONTINUATION_TEXT);
+    assert.equal(draft.content, RESCUE_CONTENT);
     assert.equal(draft.display, false);
     assert.ok(!draft.content.includes("完成"));
     assert.deepEqual(event.message, snapshot.message);
@@ -132,6 +134,37 @@ test("turn_end trailing DSML marker with zero tools triggers a neutral continuat
     const logText = readFileSync(join(dir, "pi-peak-warden.jsonl"), "utf8");
     assert.ok(!logText.includes("prefix"));
     assert.ok(!logText.includes(DEFAULT_CONTINUATION_TEXT));
+    assert.ok(!logText.includes(AGENT_DISPATCH_MARKER));
+  });
+});
+
+test("machine dispatch marker is only added to extension rescue messages", () => {
+  const { input, message_end, turn_end } = setupAll();
+  const dir = freshAgentDir();
+  withEnv(dir, () => {
+    const userInput = { type: "input", text: "plain user text", source: "interactive" };
+    const inputSnapshot = structuredClone(userInput);
+    assert.equal(input(userInput, ctx()), undefined);
+    assert.deepEqual(userInput, inputSnapshot);
+
+    const plain = assistant({ content: [{ type: "text", text: "ordinary model text" }] });
+    const plainSnapshot = structuredClone(plain);
+    assert.equal(message_end({ type: "message_end", message: plain }, ctx()), undefined);
+    assert.deepEqual(plain, plainSnapshot);
+    assert.ok(!plain.content[0].text.includes(AGENT_DISPATCH_MARKER));
+
+    const toolResult = {
+      role: "toolResult",
+      toolCallId: "c1",
+      content: [{ type: "text", text: "tool output" }],
+    };
+    const toolSnapshot = structuredClone(toolResult);
+    assert.equal(message_end({ type: "message_end", message: toolResult }, ctx()), undefined);
+    assert.deepEqual(toolResult, toolSnapshot);
+
+    const rescued = turn_end(turnEnd(markerMessage()), ctx());
+    assert.equal(rescued.entries[0].content, RESCUE_CONTENT);
+    assert.ok(rescued.entries[0].content.startsWith(AGENT_DISPATCH_MARKER));
   });
 });
 
@@ -142,7 +175,7 @@ test("turn_end raw trailing DSML triggers, but middle markers do not", () => {
     const raw = turnEnd(assistant({ content: [{ type: "text", text: "answer tail <|DSML|>" }] }));
     const result = turn_end(raw, ctx());
     assert.equal(result.continue, true);
-    assert.equal(result.entries[0].content, DEFAULT_CONTINUATION_TEXT);
+    assert.equal(result.entries[0].content, RESCUE_CONTENT);
 
     const middleMarker = turnEnd(
       assistant({
@@ -312,7 +345,7 @@ test("turn_end configuration controls continuationText and maxRescueAttempts 0 d
   writeFileSync(join(dir2, "pi-peak-warden.json"), JSON.stringify({ continuationText: "  Proceed with the next step.  " }));
   withEnv(dir2, () => {
     const result = turn_end(turnEnd(markerMessage()), ctx());
-    assert.equal(result.entries[0].content, "Proceed with the next step.");
+    assert.equal(result.entries[0].content, `${AGENT_DISPATCH_MARKER} Proceed with the next step.`);
   });
 });
 
@@ -328,7 +361,7 @@ test("turn_end log write failure still returns continuation and never throws", (
     withEnv(blocker, () => {
       const result = turn_end(turnEnd(markerMessage()), ctx());
       assert.equal(result.continue, true);
-      assert.equal(result.entries[0].content, DEFAULT_CONTINUATION_TEXT);
+      assert.equal(result.entries[0].content, RESCUE_CONTENT);
     });
   } finally {
     console.error = originalError;
@@ -384,9 +417,11 @@ test("message_end cleanup output flows into a single turn_end rescue without mut
     assert.ok(cleaned.message.content[0].text.endsWith(truncationMarker("dsml_leak")));
     const snapshot = structuredClone(cleaned.message);
 
+    assert.ok(!cleaned.message.content[0].text.includes(AGENT_DISPATCH_MARKER));
+
     const result = turn_end(turnEnd(cleaned.message), ctx());
     assert.equal(result.continue, true);
-    assert.equal(result.entries[0].content, DEFAULT_CONTINUATION_TEXT);
+    assert.equal(result.entries[0].content, RESCUE_CONTENT);
     assert.deepEqual(cleaned.message, snapshot);
     assert.equal(cleaned.message.stopReason, "stop");
 
@@ -401,5 +436,6 @@ test("message_end cleanup output flows into a single turn_end rescue without mut
     const logText = readFileSync(join(dir, "pi-peak-warden.jsonl"), "utf8");
     assert.ok(!logText.includes("LEAK_SECRET"));
     assert.ok(!logText.includes(DEFAULT_CONTINUATION_TEXT));
+    assert.ok(!logText.includes(AGENT_DISPATCH_MARKER));
   });
 });

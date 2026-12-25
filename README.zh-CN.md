@@ -62,7 +62,7 @@ pi install .
 | `garbledLimit` | `2` | 可容忍并删除的非法控制/替换字符数量；超过即在越界字符处截断并标记 `garbled`。 |
 | `loopMode` | `observe` | `observe` 只记录 `loop`，不改消息也不丢弃内容；仅显式 `truncate` 才从最早复读命中点硬截断并追加 `loop` 标记。由于 Pi 会在 `message_end` 原地更新最终助手消息，截断会改写已持久化历史；除非确需截断，保持 `observe`。非法值回退为 `observe`。 |
 | `maxRescueAttempts` | `3` | 同一会话连续 `turn_end` 救援尝试上限；达到上限后记录 `give_up` 且不再发送。`0` 关闭续跑发送，仅记录检测。出现工具调用、正常推进或用户新消息后重置。 |
-| `continuationText` | `请继续下一步。` | 触发救援时以隐藏扩展消息发送的中性、简短续跑句。 |
+| `continuationText` | `请继续下一步。` | 触发救援时以隐藏扩展消息发送的中性、简短续跑句。实际发送内容前会加上 `[AGENT-DISPATCH]` 机器溯源标记。 |
 
 配置缺失或格式错误时回退默认值。
 
