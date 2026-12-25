@@ -1,6 +1,6 @@
 {
   "name": "@shawn-svan/pi-peak-warden",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Pi extension that cleans leaked DSML tags, garbled characters, and repetition loops from assistant messages at message_end.",
   "keywords": [
     "pi-package",
