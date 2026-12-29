@@ -436,6 +436,72 @@ test("bad tool calls are classified but never modified", () => {
   assert.deepEqual(result.message.content, snapshot.content);
 });
 
+test("classifyToolCalls allows null for optional fields", () => {
+  const call = (args) => [{ type: "toolCall", id: "1", name: "known", arguments: args }];
+  assert.deepEqual(
+    classifyToolCalls(call({ path: "a", limit: null }), {
+      toolDefs: { known: { required: ["path"] } },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    classifyToolCalls(call({ path: "a", limit: null }), {
+      toolDefs: {
+        known: {
+          required: ["path"],
+          properties: { limit: { type: ["number", "null"] } },
+        },
+      },
+    }),
+    [],
+  );
+});
+
+test("classifyToolCalls allows null for required nullable fields", () => {
+  const call = [{ type: "toolCall", id: "1", name: "known", arguments: { value: null } }];
+  const defs = [
+    { nullable: ["value"] },
+    { allowNull: ["value"] },
+    { nullable: { value: true } },
+    { allowNull: { value: true } },
+    { properties: { value: { type: ["string", "null"] } } },
+    { properties: { value: { nullable: true } } },
+    { properties: { value: { allowNull: true } } },
+    { properties: { value: { const: null } } },
+    { properties: { value: { enum: ["a", null] } } },
+    { properties: { value: { anyOf: [{ type: "string" }, { const: null }] } } },
+    { properties: { value: { oneOf: [{ type: "string" }, { type: "null" }] } } },
+  ];
+  for (const extra of defs) {
+    const toolDefs = { known: { required: ["value"], ...extra } };
+    assert.deepEqual(classifyToolCalls(call, { toolDefs }), [], JSON.stringify(extra));
+  }
+});
+
+test("classifyToolCalls reports null for required non-nullable fields", () => {
+  const call = [{ type: "toolCall", id: "1", name: "known", arguments: { path: null } }];
+  assert.deepEqual(
+    classifyToolCalls(call, { toolDefs: { known: { required: ["path"] } } }),
+    ["tool_missing_required"],
+  );
+  assert.deepEqual(
+    classifyToolCalls(call, {
+      toolDefs: { known: { required: ["path"], properties: { path: { type: "string" } } } },
+    }),
+    ["tool_missing_required"],
+  );
+});
+
+test("classifyToolCalls reports missing or undefined required fields", () => {
+  const toolDefs = { known: { required: ["path"] } };
+  const missing = [{ type: "toolCall", id: "1", name: "known", arguments: {} }];
+  assert.deepEqual(classifyToolCalls(missing, { toolDefs }), ["tool_missing_required"]);
+  const undefinedValue = [
+    { type: "toolCall", id: "1", name: "known", arguments: { path: undefined } },
+  ];
+  assert.deepEqual(classifyToolCalls(undefinedValue, { toolDefs }), ["tool_missing_required"]);
+});
+
 test("message_end handler bypasses non-assistant messages without logging", () => {
   const handler = setup();
   for (const role of ["user", "toolResult", "custom"]) {

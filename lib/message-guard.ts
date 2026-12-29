@@ -10,6 +10,33 @@ function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+function metadataAllowsNull(meta, key) {
+  if (Array.isArray(meta)) return meta.includes(key);
+  if (isPlainObject(meta)) return meta[key] === true;
+  return false;
+}
+
+function schemaAllowsNull(schema) {
+  if (!isPlainObject(schema)) return false;
+  if (schema.type === "null") return true;
+  if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
+  if (schema.nullable === true || schema.allowNull === true) return true;
+  if (schema.const === null) return true;
+  if (Array.isArray(schema.enum) && schema.enum.includes(null)) return true;
+  for (const key of ["anyOf", "oneOf"]) {
+    if (Array.isArray(schema[key]) && schema[key].some(schemaAllowsNull)) return true;
+  }
+  return false;
+}
+
+function defAllowsNull(def, key) {
+  if (!isPlainObject(def)) return false;
+  if (metadataAllowsNull(def.nullable, key)) return true;
+  if (metadataAllowsNull(def.allowNull, key)) return true;
+  if (isPlainObject(def.properties) && schemaAllowsNull(def.properties[key])) return true;
+  return false;
+}
+
 function addCode(codes, code) {
   if (!codes.includes(code)) codes.push(code);
 }
@@ -379,9 +406,12 @@ export function classifyToolCalls(content, options) {
       for (const key of required) {
         if (
           !Object.prototype.hasOwnProperty.call(block.arguments, key) ||
-          block.arguments[key] === undefined ||
-          block.arguments[key] === null
+          block.arguments[key] === undefined
         ) {
+          addCode(codes, "tool_missing_required");
+          break;
+        }
+        if (block.arguments[key] === null && !defAllowsNull(def, key)) {
           addCode(codes, "tool_missing_required");
           break;
         }
