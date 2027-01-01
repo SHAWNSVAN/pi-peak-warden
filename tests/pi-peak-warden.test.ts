@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   DSML_RE,
+  hasTrailingDsmlLeakText,
   isMarkerPrefix,
   scanChunk,
   truncationMarker,
@@ -225,6 +226,27 @@ test("DSML detection ignores legal mentions, comparisons, quotes, and code block
   assert.equal(cleaned.truncated, true);
   assert.equal(cleaned.truncationCode, "dsml_leak");
   assert.ok(!JSON.stringify(cleaned.message).includes("LEAK_SECRET"));
+});
+
+test("DSML opener followed by tool_calls and prose is not a leak or trailing leak", () => {
+  const dsml = ["DS", "ML"].join("");
+  const opener = ["<|", dsml, "|"].join("");
+  const openerTag = opener + ">";
+  const toolCalls = "tool_calls";
+  const prose = "This is ordinary prose after the snippet.";
+  for (const stop of ["", ">"]) {
+    const text = opener + toolCalls + stop + "\n\n" + prose;
+    const message = assistant({ content: [{ type: "text", text }] });
+    const result = assertIdempotent(message);
+    assert.equal(result.changed, false, stop);
+    assert.equal(result.message.content[0].text, text, stop);
+    assert.equal(hasTrailingDsmlLeakText(text), false, stop);
+  }
+
+  for (const trailing of [opener, `${opener}${toolCalls}`, openerTag, `${openerTag}${toolCalls}`]) {
+    assert.equal(hasTrailingDsmlLeakText(`prefix ${trailing}`), true, trailing);
+    assert.equal(hasTrailingDsmlLeakText(`prefix ${trailing}\n\n`), true, trailing);
+  }
 });
 
 test("streaming scan keeps legal code and quotes intact while catching split leaks", () => {

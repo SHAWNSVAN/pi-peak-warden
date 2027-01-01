@@ -191,6 +191,25 @@ test("turn_end raw trailing DSML triggers, but middle markers do not", () => {
   });
 });
 
+test("message_end and turn_end keep prose after a protocol snippet and do not rescue", () => {
+  const { message_end, turn_end } = setupAll();
+  const dir = freshAgentDir();
+  const dsml = ["DS", "ML"].join("");
+  const opener = ["<|", dsml, "|"].join("");
+  const prose = "This is ordinary prose after the snippet.";
+  withEnv(dir, () => {
+    for (const stop of ["", ">"]) {
+      const text = `${opener}tool_calls${stop}\n\n${prose}`;
+      const raw = assistant({ content: [{ type: "text", text }] });
+      const cleaned = message_end({ type: "message_end", message: raw }, ctx());
+      const message = cleaned ? cleaned.message : raw;
+      assert.equal(message.content[0].text, text, stop);
+      assert.ok(message.content[0].text.endsWith(prose), stop);
+      assert.equal(turn_end(turnEnd(message), ctx()), undefined, stop);
+    }
+  });
+});
+
 test("turn_end ignores trailing quotes, code, and legal DSML text, but rescues trailing leak tags", () => {
   const { turn_end } = setupAll();
   const dir = freshAgentDir();

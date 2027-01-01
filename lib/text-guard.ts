@@ -1,6 +1,5 @@
-export const DSML_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML(?:\s*[|\uFF5C]?\s*\/?\s*>|\s*[|\uFF5C]\s*(?=[\p{L}\p{N}_]))/iu;
-const TRAILING_DSML_TAG_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML\s*[|\uFF5C]?\s*\/?\s*>\s*$/iu;
-const TRAILING_DSML_OPEN_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML\s*[|\uFF5C]\s*(?=[\p{L}\p{N}_])/iu;
+export const DSML_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML\s*[|\uFF5C]?\s*\/?\s*>/iu;
+const TRAILING_DSML_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML(?:\s*[|\uFF5C]\s*>?[\p{L}\p{N}_.-]*|\s*\/?>)?$/iu;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 const BLOCKQUOTE_RE = /^ {0,3}>/;
@@ -190,11 +189,10 @@ export function findDsmlLeaks(text, options = {}) {
 
 export function hasTrailingDsmlLeakText(text) {
   if (typeof text !== "string") return false;
-  const leaks = findDsmlLeaks(text);
-  if (leaks.length === 0) return false;
-  const last = leaks[leaks.length - 1];
-  const tail = text.slice(last.index);
-  return TRAILING_DSML_TAG_RE.test(tail) || TRAILING_DSML_OPEN_RE.test(tail);
+  const trimmed = text.replace(/\s+$/u, "");
+  const m = TRAILING_DSML_RE.exec(trimmed);
+  if (!m) return false;
+  return !isIgnored(ignoredRanges(trimmed), m.index);
 }
 
 export function scanChunk(held, text, isFinal) {
