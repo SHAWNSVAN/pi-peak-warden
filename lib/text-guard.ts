@@ -1,4 +1,10 @@
-export const DSML_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML/i;
+export const DSML_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML(?:\s*[|\uFF5C]?\s*\/?\s*>|\s*[|\uFF5C]\s*(?=[\p{L}\p{N}_]))/iu;
+const TRAILING_DSML_TAG_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML\s*[|\uFF5C]?\s*\/?\s*>\s*$/iu;
+const TRAILING_DSML_OPEN_RE = /<\s*\/?\s*[\u200B-\u200D\uFEFF]*[\uFF5C|]?\s*DSML\s*[|\uFF5C]\s*(?=[\p{L}\p{N}_])/iu;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/;
+const BLOCKQUOTE_RE = /^ {0,3}>/;
+const QUOTE_PAIRS = { '"': '"', '\u201C': '\u201D', '\u300C': '\u300D', '\u300E': '\u300F' };
 export const TRUNCATION_MARKER_PREFIX = "[pi-peak-warden: truncated:";
 export const HOLD_MAX_CHARS = 24;
 export const HOLD_MAX_BYTES = 96;
@@ -69,7 +75,14 @@ export function isMarkerPrefix(s) {
     i++;
     k++;
   }
-  return i === n && k <= DSML_TARGET.length;
+  if (k < DSML_TARGET.length) return i === n;
+  if (i === n) return true;
+  while (i < n && WS_RE.test(s[i])) i++;
+  if (i < n && (s[i] === "|" || s[i] === "\uFF5C")) i++;
+  while (i < n && WS_RE.test(s[i])) i++;
+  if (i < n && s[i] === "/") i++;
+  while (i < n && WS_RE.test(s[i])) i++;
+  return i === n || s[i] === ">";
 }
 
 export function findHoldSuffixStart(combined) {
@@ -86,17 +99,116 @@ export function findHoldSuffixStart(combined) {
   return -1;
 }
 
+function fenceCloses(line, fence) {
+  const m = FENCE_CLOSE_RE.exec(line);
+  return Boolean(m && m[1][0] === fence.ch && m[1].length >= fence.len);
+}
+
+function addInlineIgnored(line, offset, ranges, unclosedInline) {
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < line.length && line[i + run] === "`") run++;
+      const close = line.indexOf("`".repeat(run), i + run);
+      if (close >= 0) {
+        ranges.push([offset + i, offset + close + run]);
+        i = close + run;
+        continue;
+      }
+      if (unclosedInline) ranges.push([offset + i, offset + line.length]);
+      i += run;
+      continue;
+    }
+    const closer = QUOTE_PAIRS[ch];
+    if (closer) {
+      const close = line.indexOf(closer, i + 1);
+      if (close > i) {
+        ranges.push([offset + i, offset + close + 1]);
+        i = close + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
+function ignoredRanges(text, unclosedInline = false) {
+  const ranges = [];
+  let fence = null;
+  let lineStart = 0;
+  while (lineStart <= text.length) {
+    let lineEnd = text.indexOf("\n", lineStart);
+    if (lineEnd < 0) lineEnd = text.length;
+    const line = text.slice(lineStart, lineEnd);
+    if (fence) {
+      ranges.push([lineStart, lineEnd]);
+      if (fenceCloses(line, fence)) fence = null;
+    } else {
+      const m = FENCE_OPEN_RE.exec(line);
+      if (m) {
+        ranges.push([lineStart, lineEnd]);
+        fence = { ch: m[1][0], len: m[1].length };
+      } else if (BLOCKQUOTE_RE.test(line)) {
+        ranges.push([lineStart, lineEnd]);
+      } else {
+        addInlineIgnored(line, lineStart, ranges, unclosedInline);
+      }
+    }
+    if (lineEnd === text.length) break;
+    lineStart = lineEnd + 1;
+  }
+  return ranges;
+}
+
+function isIgnored(ranges, index) {
+  for (const [start, end] of ranges) {
+    if (index < start) return false;
+    if (index < end) return true;
+  }
+  return false;
+}
+
+export function findDsmlLeaks(text, options = {}) {
+  if (typeof text !== "string" || text.length === 0) return [];
+  const ranges = ignoredRanges(text, Boolean(options.unclosedInline));
+  const re = new RegExp(DSML_RE.source, `${DSML_RE.flags}g`);
+  const leaks = [];
+  let m;
+  while ((m = re.exec(text))) {
+    const index = m.index;
+    if (isIgnored(ranges, index)) {
+      re.lastIndex = index + 1;
+      continue;
+    }
+    leaks.push({ index, length: m[0].length });
+    re.lastIndex = index + m[0].length;
+  }
+  return leaks;
+}
+
+export function hasTrailingDsmlLeakText(text) {
+  if (typeof text !== "string") return false;
+  const leaks = findDsmlLeaks(text);
+  if (leaks.length === 0) return false;
+  const last = leaks[leaks.length - 1];
+  const tail = text.slice(last.index);
+  return TRAILING_DSML_TAG_RE.test(tail) || TRAILING_DSML_OPEN_RE.test(tail);
+}
+
 export function scanChunk(held, text, isFinal) {
   const combined = (held || "") + (text || "");
-  const m = DSML_RE.exec(combined);
-  if (m) {
-    return { out: combined.slice(0, m.index), held: "", leak: true };
+  const leaks = findDsmlLeaks(combined, { unclosedInline: !isFinal });
+  if (leaks.length > 0) {
+    return { out: combined.slice(0, leaks[0].index), held: "", leak: true };
   }
   if (isFinal) {
     return { out: combined, held: "", leak: false };
   }
   const start = findHoldSuffixStart(combined);
-  if (start >= 0) {
+  const ranges = ignoredRanges(combined, true);
+  if (start >= 0 && !isIgnored(ranges, start)) {
     return { out: combined.slice(0, start), held: combined.slice(start), leak: false };
   }
   return { out: combined, held: "", leak: false };

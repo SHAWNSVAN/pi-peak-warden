@@ -191,6 +191,37 @@ test("turn_end raw trailing DSML triggers, but middle markers do not", () => {
   });
 });
 
+test("turn_end ignores trailing quotes, code, and legal DSML text, but rescues trailing leak tags", () => {
+  const { turn_end } = setupAll();
+  const dir = freshAgentDir();
+  const leakTag = ["<|", "DS", "ML", "|>"].join("");
+  const closeTag = ["</|", "DS", "ML", "|>"].join("");
+  withEnv(dir, () => {
+    for (const text of [
+      `answer ends with quote "${leakTag}"`,
+      `answer\n\`\`\`\n${leakTag}\n\`\`\`\n`,
+      `answer\n> ${leakTag}`,
+      "if (count < DSML_LIMIT) return;",
+      `The parser ignores ${leakTag} in examples.`,
+    ]) {
+      assert.equal(
+        turn_end(turnEnd(assistant({ content: [{ type: "text", text }] })), ctx()),
+        undefined,
+        text,
+      );
+    }
+    const trailing = turnEnd(assistant({
+      content: [{ type: "text", text: `answer ${leakTag}` }],
+    }));
+    assert.equal(turn_end(trailing, ctx()).continue, true);
+
+    const trailingClose = turnEnd(assistant({
+      content: [{ type: "text", text: `answer ${closeTag}` }],
+    }));
+    assert.equal(turn_end(trailingClose, ctx()).continue, true);
+  });
+});
+
 test("turn_end skips tool calls, empty turns, aborted, error, and length endings", () => {
   const { turn_end } = setupAll();
   const dir = freshAgentDir();

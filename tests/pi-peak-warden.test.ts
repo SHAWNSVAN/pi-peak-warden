@@ -197,6 +197,72 @@ test("trailing legal DSML prefix is not false-truncated", () => {
   });
 });
 
+test("DSML detection ignores legal mentions, comparisons, quotes, and code blocks", () => {
+  const leakTag = ["<|", "DS", "ML", "|>"].join("");
+  const legalTexts = [
+    "if (count < DSML_LIMIT) return true;",
+    "The DSML parser handles this.",
+    `The doc shows "${leakTag}" as an example.`,
+    `Use \`${leakTag}\` to start tool calls.`,
+    `Example:\n\`\`\`\n${leakTag}LEAK_SECRET\n\`\`\`\n`,
+    `> quoted ${leakTag} only\n`,
+    `> quote ends with ${leakTag}`,
+  ];
+  for (const text of legalTexts) {
+    const message = assistant({ content: [{ type: "text", text }] });
+    const result = assertIdempotent(message);
+    assert.equal(result.changed, false, text);
+    assert.equal(result.message, message, text);
+    assert.deepEqual(result.codes, [], text);
+  }
+  assert.equal(DSML_RE.test("if (count < DSML_LIMIT) return true;"), false);
+  assert.equal(DSML_RE.test("The DSML parser handles this."), false);
+
+  const real = assistant({
+    content: [{ type: "text", text: `prefix ${leakTag}LEAK_SECRET` }],
+  });
+  const cleaned = assertIdempotent(real);
+  assert.equal(cleaned.truncated, true);
+  assert.equal(cleaned.truncationCode, "dsml_leak");
+  assert.ok(!JSON.stringify(cleaned.message).includes("LEAK_SECRET"));
+});
+
+test("streaming scan keeps legal code and quotes intact while catching split leaks", () => {
+  const leakTag = ["<|", "DS", "ML", "|>"].join("");
+  const legalChunks = [
+    "if (count < DS",
+    "ML_LIMIT) { return \`<|",
+    "DS",
+    "ML|>\`; }\n",
+    `\`\`\`\n${leakTag}\n\`\`\`\n`,
+    `> quote "${leakTag}"\n`,
+  ];
+  let held = "";
+  let out = "";
+  for (const chunk of legalChunks) {
+    const piece = scanChunk(held, chunk, false);
+    assert.equal(piece.leak, false, chunk);
+    out += piece.out;
+    held = piece.held;
+  }
+  const final = scanChunk(held, "", true);
+  assert.equal(final.leak, false);
+  assert.equal(out + final.out, legalChunks.join(""));
+
+  const prefix = "safe ";
+  const full = prefix + leakTag + "LEAK_SECRET";
+  for (let k = 1; k < full.length; k++) {
+    const first = scanChunk("", full.slice(0, k), false);
+    if (first.leak) {
+      assert.equal(first.out, prefix, `split ${k}`);
+      continue;
+    }
+    const second = scanChunk(first.held, full.slice(k), true);
+    assert.equal(first.out + second.out, prefix, `split ${k}`);
+    assert.equal(second.leak, true, `split ${k}`);
+  }
+});
+
 test("garbled characters are removed up to the limit and truncate beyond it", () => {
   const removed = cleanAssistantMessage(assistant({
     content: [{ type: "text", text: "a\uFFFD\u0001b" }],

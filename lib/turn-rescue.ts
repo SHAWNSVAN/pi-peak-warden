@@ -1,9 +1,8 @@
-import { DSML_RE, truncationMarker } from "./text-guard.ts";
+import { hasTrailingDsmlLeakText, truncationMarker } from "./text-guard.ts";
 
 export const DEFAULT_CONTINUATION_TEXT = "请继续下一步。";
 export const AGENT_DISPATCH_MARKER = "[AGENT-DISPATCH]";
 export const DEFAULT_MAX_RESCUE_ATTEMPTS = 3;
-const TRAILING_WINDOW_CHARS = 200;
 
 export function maxRescueAttemptsOf(options) {
   const v = options && options.maxRescueAttempts;
@@ -47,7 +46,5 @@ export function hasTrailingDsmlLeak(message) {
   if (!trimmed) return false;
   const marker = truncationMarker("dsml_leak");
   if (trimmed.endsWith(marker)) return true;
-  const tail = trimmed.slice(-TRAILING_WINDOW_CHARS);
-  DSML_RE.lastIndex = 0;
-  return DSML_RE.test(tail);
+  return hasTrailingDsmlLeakText(trimmed);
 }

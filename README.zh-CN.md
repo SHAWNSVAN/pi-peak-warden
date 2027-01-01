@@ -6,13 +6,13 @@
 
 ## 功能
 
-- **DSML/控制标签泄漏清洗。** 检测助手 `text` 与 `thinking` 内容块中的 DSML 泄漏标记，支持跨内容块拼接检测。从最早泄漏点截断所在文本块，保留干净前缀，并丢弃同消息后续助手正文。尾端仅是合法前缀（例如 `<DS`）时不会误截。
+- **DSML/控制标签泄漏清洗。** 检测助手 `text` 与 `thinking` 内容块中的 DSML 泄漏标记，支持跨内容块拼接检测。只把完整协议标签视为泄漏；合法提及、比较式、引号内文本与代码块不参与检测。从最早泄漏点截断所在文本块，保留干净前缀，并丢弃同消息后续助手正文。尾端仅是合法前缀（例如 `<DS`）时不会误截。
 - **非法字符清洗。** 删除非法控制字符/替换字符，容忍次数由 `garbledLimit` 控制（默认 `2`）；超过阈值时在越界字符处截断。
 - **复读退化检测。** 检测 3 次重复句（单句至少 24 字符）以及 6/8/12-word n-gram 复读。默认（`loopMode: "observe"`）只记录 `loop` 日志码，不改消息、不丢内容；仅显式 `loopMode: "truncate"` 时才从最早命中点截断并保留干净前缀。
 - **可见截断标记。** 任何截断都会追加固定助手可见标记 `[pi-peak-warden: truncated:<code>]`（`dsml_leak`、`garbled`，以及 truncate 模式下的 `loop`），不会把截断静默伪装成正常完整回复。
 - **结束状态分类。** 识别 `stop`、`length`、`toolUse`、`aborted`、`error` 等 `stopReason`；对 `silent_stop`（无可见正文且无工具调用的正常 `stop`）、`truncated`（`length` / `max_tokens`）及异常结束分类并记日志。`stop` 携带合法工具调用属正常结束，不判 `bad_finish`；`toolUse` 但无工具调用仍判 `bad_finish`。只分类和记日志，不改变结束语义。
 - **坏工具调用分类。** 对结构异常的工具调用做纯函数分类并记日志，不改参数、不删除工具调用。
-- **回合结束 DSML 续跑救援。** 在 `turn_end` 中，当已完成的助手回合零工具调用且消息末尾区域含 DSML 标记（原始 DSML 文本或 `[pi-peak-warden: truncated:dsml_leak]` 标记）时，扩展提议追加一条隐藏的 `custom_message` 并设置 `continue: true`，请求继续下一步。它只作为未覆盖路由的保险，不治历史污染。正文中间标记、空回合、有工具调用、取消/中止、错误以及 `length`/`max_tokens` 截断一律不触发。连续救援次数受 `maxRescueAttempts` 限制（默认 `3`；`0` 关闭发送，仅记录检测）。
+- **回合结束 DSML 续跑救援。** 在 `turn_end` 中，当已完成的助手回合零工具调用且消息末尾确认是 DSML 泄漏标记（原始 DSML 标签或 `[pi-peak-warden: truncated:dsml_leak]` 标记）时，扩展提议追加一条隐藏的 `custom_message` 并设置 `continue: true`，请求继续下一步。它只作为未覆盖路由的保险，不治历史污染。正文中间标记、末尾引用或合法文本、空回合、有工具调用、取消/中止、错误以及 `length`/`max_tokens` 截断一律不触发。连续救援次数受 `maxRescueAttempts` 限制（默认 `3`；`0` 关闭发送，仅记录检测）。
 - **用户输入退避。** 扩展监听 Pi 的 `input` 事件以及 `turn_end` 时的待处理队列；用户打字或已有排队输入时退避，不续跑。
 - **Fail-open 钩子。** `message_end` 只处理 `role === "assistant"` 的消息；user、toolResult、custom 等其他消息原样放行。钩子内部异常时放行原消息并记录单行错误日志；日志写入失败不影响消息放行或回合结束。
 - **幂等且不破坏消息。** 干净的 `message_end` 消息原样返回，清洗结果再次运行不再产生变化。回合结束救援只追加边界提议，不改写已持久化的助手消息或 `stopReason`。

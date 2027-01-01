@@ -1,6 +1,6 @@
 import {
-  DSML_RE,
   createDegenerationDetector,
+  findDsmlLeaks,
   garbledLimitOf,
   isGarbledChar,
   truncationMarker,
@@ -146,9 +146,9 @@ export function cleanAssistantMessage(message, options) {
   }
 
   let cut = null;
-  const dsml = DSML_RE.exec(combined);
-  if (dsml) {
-    const at = mapCombinedOffset(segments, dsml.index);
+  const dsmlLeaks = findDsmlLeaks(combined);
+  if (dsmlLeaks.length > 0) {
+    const at = mapCombinedOffset(segments, dsmlLeaks[0].index);
     cut = pickEarliest(cut, {
       code: "dsml_leak",
       priority: 0,
